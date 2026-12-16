@@ -523,6 +523,48 @@ impl Acc {
 
 /// Everything one pass accumulates, keyed so iteration order is the SQL's `ORDER BY` terms. A `None` in a
 /// cell/camp key is the provider's `NULL` group: observations that had no position.
+/// The fields of one ability entity this pass compares between packets.
+#[derive(Default, Clone, PartialEq)]
+struct AbilityPrev {
+    cd_start: f32,
+    cd_end: f32,
+    charges: i64,
+    recharge_start: f32,
+    recharge_end: f32,
+}
+
+/// MurmurHash2 with the game's seed, over the lowercased class name: the id every ability and item carries
+/// (`ability_golden_idol` -> 2521299219). Message 365 carries only the class name, `items.item` carries this id.
+pub fn ability_id_of(name: &str) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    let data = name.to_ascii_lowercase().into_bytes();
+    let mut h: u32 = 0x3141_5926 ^ (data.len() as u32);
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        k = k.wrapping_mul(M);
+        k ^= k >> 24;
+        k = k.wrapping_mul(M);
+        h = h.wrapping_mul(M);
+        h ^= k;
+    }
+    let rem = chunks.remainder();
+    if rem.len() >= 3 {
+        h ^= u32::from(rem[2]) << 16;
+    }
+    if rem.len() >= 2 {
+        h ^= u32::from(rem[1]) << 8;
+    }
+    if !rem.is_empty() {
+        h ^= u32::from(rem[0]);
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    h
+}
+
 #[derive(Default)]
 pub struct Sink {
     /// The optional `--raw` dump: every observation, in chunked files. `None` for every ordinary parse.
@@ -556,6 +598,21 @@ pub struct Sink {
     /// pawns, and a pawn index is not a seat: on match 154432237 the twelve pawns are entity indices 74, 75, 77, 78,
     /// 80, 84, 85, 86, 90, 91, 92, 95 against lobby slots 11, 9, 7, 6, 4, 1, 5, 3, 10, 2, 12, 8.
     pawn_seat: BTreeMap<i32, i64>,
+    /// The `casts` family: `(tick, slot, ability id)` -> one `k_EUserMessage_ImportantAbilityUsed`. Keyed by the tick
+    /// so two uses in one second stay two rows. A *highlight* list, not the full cast stream (see `families/casts.rs`).
+    casts: BTreeMap<(i64, i64, i64, i64), ()>,
+    /// Cast events whose caster could not be placed on a seat; kept as a count so an empty family can be explained.
+    pub casts_unplaced: i64,
+    /// Cast events seen at all, and ability names that did not hash to a known item id (diagnostic).
+    pub casts_events: i64,
+    /// Diagnostic cast source #2: counts from the ability entities' own cooldown / charge fields, per `(slot, ability)`
+    /// -> `(cooldown starts, charge drops)`. Not written to a parquet; reported next to `casts` for the comparison.
+    pub cooldown_counts: BTreeMap<(i64, i64), (i64, i64)>,
+    /// Number of cooldown / charge field changes seen on ability entities of a hero (any change, as the crate's
+    /// `AbilityTracker` would emit), and the abilities seen.
+    pub cooldown_changes: i64,
+    ability_keys: HashMap<String, [Option<u64>; 7]>,
+    ability_prev: HashMap<i32, AbilityPrev>,
     /// SteamID account -> `player_slot`, from the board. The join that turns a `CPlayerSlot` into the number the page
     /// draws; `items` and `deaths` both read this one map rather than each deriving their own.
     seat_of_account: BTreeMap<i64, i64>,
@@ -1104,6 +1161,73 @@ impl Sink {
     /// put thirteen of one player's purchases on the right card and every other player's on the wrong one — a
     /// permutation, because a `CPlayerSlot` is handed out when a player connects. The seat therefore comes from the
     /// `userinfo` string table, which pairs each `userid` with a SteamID, and from the board's SteamID -> seat map.
+    /// Diagnostic cast source #2: the ability entities' own cooldown and charge fields. An ability that was used
+    /// starts its cooldown (`m_flCooldownStart` moves forward); a charge ability spends a charge instead
+    /// (`m_iRemainingCharges` drops, and `m_flChargeRechargeStart` moves). Both are counted per `(slot, ability)`.
+    pub fn count_cooldowns(&mut self, parser: &Parser) -> Result<()> {
+        parser
+            .run_to_end(|ctx| self.observe_abilities(ctx, 0))
+            .context("the cooldown comparison pass")?;
+        Ok(())
+    }
+
+    fn observe_abilities(&mut self, ctx: &boon::Context, tick: i64) {
+        const PATHS: [&str; 7] = [
+            "m_nSubclassID",
+            "m_flCooldownStart",
+            "m_flCooldownEnd",
+            "m_iRemainingCharges",
+            "m_flChargeRechargeStart",
+            "m_flChargeRechargeEnd",
+            "m_hOwnerEntity",
+        ];
+        let _ = tick;
+        let updated: Vec<i32> = ctx.entities().updated_indices().to_vec();
+        for idx in updated {
+            let Some(entity) = ctx.entities().get(idx) else { continue };
+            if !entity.class_name.contains("Ability") {
+                continue;
+            }
+            let class: &str = entity.class_name.as_ref();
+            if !self.ability_keys.contains_key(class) {
+                let keys = match ctx.serializers().get(&entity.class_name) {
+                    Some(ser) => PATHS.map(|p| ser.resolve_field_key(p)),
+                    None => [None; 7],
+                };
+                self.ability_keys.insert(class.to_string(), keys);
+            }
+            let [id, start, end, charges, rstart, rend, owner] = self.ability_keys[class];
+            if end.is_none() || charges.is_none() {
+                continue;
+            }
+            let Some(owner) = entity.get_handle(owner) else { continue };
+            let Some(slot) = self.pawn_seat.get(&((owner & 0x3FFF) as i32)).copied() else { continue };
+            let ability = i64::from(entity.get_u32(id));
+            let now = AbilityPrev {
+                cd_start: entity.get_f32(start),
+                cd_end: entity.get_f32(end),
+                charges: entity.get_i64(charges),
+                recharge_start: entity.get_f32(rstart),
+                recharge_end: entity.get_f32(rend),
+            };
+            let before = self.ability_prev.get(&idx).cloned();
+            if before.as_ref() == Some(&now) {
+                continue;
+            }
+            self.cooldown_changes += 1;
+            if let Some(b) = &before {
+                let e = self.cooldown_counts.entry((slot, ability)).or_insert((0, 0));
+                if now.cd_start > b.cd_start && now.cd_end > now.cd_start {
+                    e.0 += 1;
+                }
+                if now.charges < b.charges {
+                    e.1 += 1;
+                }
+            }
+            self.ability_prev.insert(idx, now);
+        }
+    }
+
     fn observe_events(&mut self, ctx: &boon::Context, events: &[boon::GameEvent]) {
         if self.raw.is_some() {
             let tick = ctx.tick() as i64;
@@ -1135,6 +1259,8 @@ impl Sink {
         /// `k_EUserMsg_Damage`: one message per damage instance. `damage` is the amount, `citadel_type` the kind of
         /// damage and `ability_id` the source, all of which the family keeps; `hits` is unused because a hit is not a row.
         const DAMAGE: u32 = 300;
+        /// `k_EUserMessage_ImportantAbilityUsed` (365): a notable ability use, by class name.
+        const IMPORTANT_ABILITY_USED: u32 = 365;
         /// `k_EUserMessage_GameOver` (346): the game's own announcement, `winning_team` in the wire's 2|3 numbering.
         /// Measured: exactly one in the match, at 1954 s, naming side 2 — the same side `m_pGameRules.m_iWinningTeam`
         /// flips to a second later.
@@ -1256,6 +1382,25 @@ impl Sink {
                     e.2 += 1;
                     let e = self.damage.entry((bucket, victim, src, kind)).or_insert((0.0, 0.0, 0));
                     e.1 += dmg;
+                }
+                IMPORTANT_ABILITY_USED => {
+                    let Ok(msg) = boon_proto::proto::CCitadelUserMessageImportantAbilityUsed::decode(
+                        event.payload.as_slice(),
+                    ) else {
+                        continue;
+                    };
+                    self.casts_events += 1;
+                    let seat = msg
+                        .caster
+                        .and_then(|h| self.pawn_seat.get(&((h & 0x3FFF) as i32)).copied());
+                    let Some(seat) = seat else {
+                        self.casts_unplaced += 1;
+                        continue;
+                    };
+                    let ability = i64::from(ability_id_of(msg.ability_name.as_deref().unwrap_or("")));
+                    // `idx` keeps two identical uses in one tick as two rows.
+                    let n = self.casts.range((event.tick as i64, seat, ability, 0)..=(event.tick as i64, seat, ability, i64::MAX)).count() as i64;
+                    self.casts.insert((event.tick as i64, seat, ability, n), ());
                 }
                 HERO_KILLED => {
                     let Ok(msg) = boon_proto::proto::CCitadelUserMsgHeroKilled::decode(
@@ -1716,6 +1861,13 @@ const HERO_DAMAGE: &[(&str, Kind)] = &[
     ("n", Kind::ReqI64),
 ];
 const DAMAGE_S: i64 = 5;
+
+/// The casts family: one row per `ImportantAbilityUsed`. `ability` is the same id space as `items.item`.
+const CASTS: &[(&str, Kind)] = &[
+    ("t", Kind::ReqI64),
+    ("slot", Kind::ReqI64),
+    ("ability", Kind::ReqI64),
+];
 const MINION: &[(&str, Kind)] = &[
     ("t", Kind::ReqI64),
     ("idx", Kind::ReqI64),
@@ -2378,6 +2530,7 @@ impl Sink {
             "rifts" => self.world.rift_table(),
             "crates" => self.world.crates_table(),
             "sinners" => self.world.sinners_table(),
+            "casts" => self.casts_table(),
             _ => return None,
         })
     }
@@ -2584,6 +2737,16 @@ impl Sink {
     /// The five families as tables, plus `minions`, in `queries::FAMILIES` order: the index pairs artifacts by
     /// position, so the order is part of the contract. Composed from the single-family builders above, so a
     /// family's columns are written in exactly one place.
+    fn casts_table(&self) -> Table {
+        let mut t = Table::new(CASTS);
+        for (tick, slot, ability, _) in self.casts.keys() {
+            t.i64("t", Some(tick / TICK_RATE));
+            t.i64("slot", Some(*slot));
+            t.i64("ability", Some(*ability));
+        }
+        t
+    }
+
     fn damage_table(&self) -> Table {
         let mut t = Table::new(HERO_DAMAGE);
         for ((b, slot, src, kind), (dealt, taken, n)) in &self.damage {
@@ -2619,6 +2782,7 @@ impl Sink {
             ("rifts", self.world.rift_table()),
             ("crates", self.world.crates_table()),
             ("sinners", self.world.sinners_table()),
+            ("casts", self.casts_table()),
         ]
     }
 }
@@ -2810,6 +2974,8 @@ pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<S
        it, and an id left out of this set decodes to nothing at all — which arrives as an empty family rather than as an
        error, the same trap that made `fow` look like a missing feature for a day. */
     event_ids.push(300);
+    // `365` is `k_EUserMessage_ImportantAbilityUsed`; the `casts` family reads it. Left out, it decodes to nothing.
+    event_ids.push(365);
     let events: HashSet<u32> = event_ids.into_iter().collect();
     parser
         .run_to_end_with_event_types_filtered(&filter, &events, |ctx, messages| {
@@ -2824,6 +2990,11 @@ pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<S
     // a pass of its own — see `Sink::load_ziplines` for why that one is unavoidable.
     sink.settle_winner();
     sink.load_ziplines(&parser)?;
+    // Diagnostic only (`CASTS_DIAG=<csv path>`): an unfiltered second pass that counts cast-like changes on the ability
+    // entities, to compare with the `casts` family. ~5 s, and skipped for every ordinary parse.
+    if std::env::var_os("CASTS_DIAG").is_some() {
+        sink.count_cooldowns(&parser)?;
+    }
     /* THE SECOND PASS, for `--raw=all` only. `run_to_end_with_event_types_filtered` is given the seven classes the
        families read; every field of every entity needs every class, and `run_to_end` is the crate's unfiltered pass. It
        costs a second read of the file (5.2 s on the 309 MiB match), which is the price of "everything" meaning
@@ -3069,6 +3240,7 @@ mod tests {
             ("rifts", &["t", "num", "state", "team", "p0", "p1", "n0", "n1", "x", "y"]),
             ("crates", &["id", "born", "broke", "gone", "x", "y"]),
             ("sinners", &["t", "id", "hp", "hp_max", "state", "souls", "x", "y"]),
+            ("casts", &["t", "slot", "ability"]),
         ];
         let mut sink = Sink::default();
         // One group each, so `tables()` yields every family even with no replay behind it. The local-only families
