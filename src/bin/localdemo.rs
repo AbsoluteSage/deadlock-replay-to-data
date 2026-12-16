@@ -112,6 +112,21 @@ fn main() -> anyhow::Result<()> {
         "total", "", rows, bytes
     );
     println!("index        {}", index_path.display());
+    println!(
+        "casts        events {} unplaced {} | cooldown changes {} | abilities with a cooldown start {} | charge abilities {}",
+        sink.casts_events,
+        sink.casts_unplaced,
+        sink.cooldown_changes,
+        sink.cooldown_counts.values().filter(|v| v.0 > 0).count(),
+        sink.cooldown_counts.values().filter(|v| v.1 > 0).count(),
+    );
+    if let Ok(path) = std::env::var("CASTS_DIAG") {
+        let mut out = String::from("slot,ability,cooldown_starts,charge_drops\n");
+        for ((slot, ability), (a, b)) in &sink.cooldown_counts {
+            out.push_str(&format!("{slot},{ability},{a},{b}\n"));
+        }
+        let _ = std::fs::write(path, out);
+    }
     // Twelve on a match whose `userinfo` table resolves through the board; 0 is the honest answer for a replay that
     // names nobody, and it is printed so that "the names are blank" has a number to look at.
     println!("names        {}", names.len());

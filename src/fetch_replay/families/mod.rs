@@ -56,4 +56,5 @@ families! {
     result => MatchResult,
     damage => HeroDamage,
     ziplines => Ziplines,
+    casts => Casts,
 }
