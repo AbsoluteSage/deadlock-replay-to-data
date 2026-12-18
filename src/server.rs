@@ -181,7 +181,8 @@ async fn seen(State(app): State<Shared>, Query(args): Query<SeenArgs>) -> Respon
     if let Some(from) = crate::cache::claim(args.from.as_deref()) {
         app.cache.set_origin(id, from).await;
     }
-    if !force && app.cache.is_complete_sync(id) {
+    // A provider set is not the end of the road while the replay can still be had: `kick` upgrades it.
+    if !force && app.cache.is_complete_sync(id) && !app.wants_upgrade(id) {
         return (StatusCode::NO_CONTENT, [("x-poststats", "cached")]).into_response();
     }
     let label = match app.kick(id, force) {
@@ -233,7 +234,13 @@ async fn status(State(app): State<Shared>, Path(id): Path<u64>) -> Response {
         .await
         .unwrap_or(only);
     let mut doc = state;
-    let cached = app.cache.is_complete(id).await;
+    let complete = app.cache.is_complete(id).await;
+    // `full`: the whole local parse of the replay is on disk. `cached` is that, or a provider set that cannot be
+    // upgraded (replays off, or the replay could not be had on the last try) — never a set mid-upgrade.
+    let full = app.cache.is_full_sync(id);
+    let phase = app.phase(id);
+    let upgrade = app.wants_upgrade(id);
+    let cached = phase.is_none() && (full || (complete && !upgrade));
     let stamps = app.cache.stamps_on_disk(id);
     let quota = app.up.quota();
     // Something cached, and none of it under the stamp this reader speaks. A dm2 index beside a dm3
@@ -255,6 +262,10 @@ async fn status(State(app): State<Shared>, Path(id): Path<u64>) -> Response {
     );
     if let Some(map) = doc.as_object_mut() {
         map.insert("cached".into(), json!(cached));
+        map.insert("full".into(), json!(full));
+        if let Some(why) = app.replay_unavailable(id) {
+            map.insert("replay_unavailable".into(), json!(why));
+        }
         map.insert("stamp".into(), json!(crate::queries::STAMP));
         map.insert("cached_stamps".into(), json!(stamps));
         // Which path produced the document the page is about to read: `local-cache` (a body Steam's
@@ -300,14 +311,49 @@ async fn status(State(app): State<Shared>, Path(id): Path<u64>) -> Response {
             .as_ref()
             .and_then(|doc| doc.get("decoded_bytes").cloned())
             .unwrap_or(serde_json::Value::Null);
+        let expected = crate::valve::replay_expected(id);
         if done_bytes.is_some() || part_bytes.is_some() || !decoded_bytes.is_null() {
             map.insert(
                 "replay".into(),
-                json!({ "bytes": done_bytes, "part_bytes": part_bytes, "decoded_bytes": decoded_bytes }),
+                json!({
+                    "bytes": done_bytes,
+                    "part_bytes": part_bytes,
+                    "expected_bytes": expected,
+                    "decoded_bytes": decoded_bytes,
+                }),
             );
         }
-        if cached {
+        if let Some(phase) = phase {
+            // A run is on this match right now, and this is what it is doing. Nothing else overrides it: the
+            // download and the parse need no provider window.
+            map.insert("state".into(), json!(phase));
+            let detail = match (phase, part_bytes, expected) {
+                ("downloading", Some(have), Some(total)) if total > 0 => format!(
+                    "{:.0} of {:.0} MB ({}%)",
+                    have as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0,
+                    have * 100 / total
+                ),
+                ("downloading", Some(have), _) => format!("{:.0} MB", have as f64 / 1_048_576.0),
+                ("parsing", _, _) => "reading the replay".to_string(),
+                _ => String::new(),
+            };
+            map.insert("detail".into(), json!(detail));
+        } else if cached {
             // `ready` stays `ready`: the lockout is the provider's, and the artifacts are on disk.
+            map.insert("state".into(), json!("ready"));
+        } else if upgrade {
+            // The provider's set is here, the full replay is not yet: `/seen` starts it, and it needs no window.
+            let queued = app.is_pending(id);
+            map.insert("state".into(), json!(if queued { "queued" } else { "upgradable" }));
+            map.insert(
+                "detail".into(),
+                json!(if queued {
+                    "waiting for the download ahead of it"
+                } else {
+                    "the full replay is not downloaded yet; /seen starts it"
+                }),
+            );
         } else if !quota.open() {
             map.insert("state".into(), json!("rate-limited"));
             map.insert("detail".into(), json!(quota.describe()));
