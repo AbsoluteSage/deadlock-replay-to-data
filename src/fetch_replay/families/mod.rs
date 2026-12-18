@@ -60,4 +60,5 @@ families! {
     rifts => Rifts,
     crates => Crates,
     sinners => Sinners,
+    casts => Casts,
 }

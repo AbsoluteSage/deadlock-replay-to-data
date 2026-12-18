@@ -1570,6 +1570,9 @@ impl App {
                 .iter()
                 .find(|f| f.id == family)
                 .map(|f| (f.s, f.est))
+                // A local-only family (`casts`, `minions`, ...) has no query in `queries::FAMILIES`, so it states its
+                // own bucket and ceiling, the same way `localdemo` does. Without this it was written as s 0, est 0.
+                .or_else(|| crate::localdemo::local_s_est(family))
                 .unwrap_or((0, 0));
             let path = self.cache.artifact_path(id, idx);
             self.cache
