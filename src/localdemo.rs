@@ -77,6 +77,8 @@ use std::time::Instant;
 
 use crate::queries;
 
+mod world;
+
 /// The provider's ticks are the demo's ticks: 64 per second, the rate every measured row ran at.
 const TICK_RATE: i64 = 64;
 
@@ -640,6 +642,8 @@ pub struct Sink {
     /// PVS-leave rows: an entity that left the packet before it was deleted. The provider's tables carry
     /// them as rows with no side and no position, so they are counted here rather than inferred.
     pub pvs_leaves: i64,
+    /// The Idol, the Rifts, the crates and the Sinner's Sacrifice shrines: see `world.rs`.
+    pub world: world::World,
 }
 
 impl Sink {
@@ -2370,6 +2374,10 @@ impl Sink {
             "result" => self.result_table(),
             "ziplines" => self.ziplines_table(),
             "heroDamage" => self.damage_table(),
+            "idol" => self.world.idol_table(),
+            "rifts" => self.world.rift_table(),
+            "crates" => self.world.crates_table(),
+            "sinners" => self.world.sinners_table(),
             _ => return None,
         })
     }
@@ -2606,6 +2614,11 @@ impl Sink {
             ("result", self.result_table()),
             ("ziplines", self.ziplines_table()),
             ("heroDamage", self.damage_table()),
+            // The map's objects, appended for the same reason as every local family before them.
+            ("idol", self.world.idol_table()),
+            ("rifts", self.world.rift_table()),
+            ("crates", self.world.crates_table()),
+            ("sinners", self.world.sinners_table()),
         ]
     }
 }
@@ -2717,6 +2730,14 @@ pub fn local_s_est(id: &str) -> Option<(i64, i64)> {
         // second each one happened at. 8 000 is a ceiling for a match whose lanes changed hands twice as often.
         "ziplines" => Some((1, 8_000)),
         "heroDamage" => Some((DAMAGE_S, 12_000)),
+        // Once a second while the Idol is on the map: 1 300 rows measured on match 151579166.
+        "idol" => Some((1, 6_000)),
+        // Once a second while a Rift is live, five Rifts of about 25 s each on match 151579166.
+        "rifts" => Some((1, 2_000)),
+        // One row per crate, not per second: 672 on match 151579166, so `s` is 0.
+        "crates" => Some((0, 4_000)),
+        // A change log: one row per change of health or state.
+        "sinners" => Some((1, 4_000)),
         _ => None,
     }
 }
@@ -2762,6 +2783,7 @@ pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<S
     let filter: HashSet<&str> = segments
         .into_iter()
         .chain([CONTROLLER, HERO_PAWN, TEAM, GAME_RULES])
+        .chain(world::CLASSES.iter().copied())
         .collect();
 
     let mut sink = Sink::default();
@@ -2793,6 +2815,7 @@ pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<S
         .run_to_end_with_event_types_filtered(&filter, &events, |ctx, messages| {
             sink.observe(ctx);
             sink.observe_events(ctx, messages);
+            sink.world.observe(ctx);
         })
         .context("streaming the demo's ticks")?;
 
@@ -3042,6 +3065,10 @@ mod tests {
                 "heroDamage",
                 &["t", "slot", "src", "kind", "dealt", "taken", "n"],
             ),
+            ("idol", &["t", "state", "team", "hero", "x", "y"]),
+            ("rifts", &["t", "num", "state", "team", "p0", "p1", "n0", "n1", "x", "y"]),
+            ("crates", &["id", "born", "broke", "gone", "x", "y"]),
+            ("sinners", &["t", "id", "hp", "hp_max", "state", "souls", "x", "y"]),
         ];
         let mut sink = Sink::default();
         // One group each, so `tables()` yields every family even with no replay behind it. The local-only families

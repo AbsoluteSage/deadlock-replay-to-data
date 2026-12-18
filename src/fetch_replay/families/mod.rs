@@ -56,4 +56,8 @@ families! {
     result => MatchResult,
     damage => HeroDamage,
     ziplines => Ziplines,
+    idol => Idol,
+    rifts => Rifts,
+    crates => Crates,
+    sinners => Sinners,
 }
