@@ -2880,6 +2880,8 @@ pub fn local_s_est(id: &str) -> Option<(i64, i64)> {
         // Changes, not a series: 3 985 measured on match 154432237 (334 nodes, 3 651 ownership flips), keyed by the
         // second each one happened at. 8 000 is a ceiling for a match whose lanes changed hands twice as often.
         "ziplines" => Some((1, 8_000)),
+        // A highlight list, one row per notable ability use: 2 208 on match 151579166 (44 min), 8 000 is a ceiling.
+        "casts" => Some((1, 8_000)),
         "heroDamage" => Some((DAMAGE_S, 12_000)),
         _ => None,
     }
