@@ -150,6 +150,17 @@ const REPLAY_CEILING: u64 = 400 * 1024 * 1024;
 /// over nothing, and a page that announces four matches does not want four of them.
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+/// The replay being downloaded and the size the host said it is, for `/match/{id}/status`'s progress.
+static EXPECTED: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+/// The whole size of the replay downloading for `id`, when the host named one.
+pub fn replay_expected(id: u64) -> Option<u64> {
+    match *EXPECTED.lock().expect("expected lock") {
+        Some((held, total)) if held == id => Some(total),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub enum VErr {
     /// The CDN does not have it: a 404 means this match is past its ~30-day retention, or the salt is
@@ -378,6 +389,10 @@ impl Valve {
             // 206 continues the part; a 200 means the server ignored the range and is sending the whole
             // file, so the part is discarded rather than appended to.
             let append = status.as_u16() == 206 && have > 0;
+            if let Some(len) = reply.content_length() {
+                let total = if append { have + len } else { len };
+                *EXPECTED.lock().expect("expected lock") = Some((id, total));
+            }
             let mut file = if append {
                 tokio::fs::OpenOptions::new()
                     .append(true)

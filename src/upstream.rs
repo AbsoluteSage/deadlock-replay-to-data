@@ -109,6 +109,9 @@ pub struct Upstream {
     /// Requests started since this window opened. Not persisted: a restart before the window opens makes
     /// none at all, and a restart after it gets the one retry the provider asked for.
     spent: Mutex<u32>,
+    /// Its own small gate for `/matches/{id}/salts`: a ClickHouse read the provider serves from its cache, not
+    /// the Steam bucket the document routes spend. A 429 here shuts this gate and nothing else, until it says.
+    salts_until: Mutex<u64>,
 }
 
 pub struct Submitted {
@@ -208,6 +211,7 @@ impl Upstream {
             quota: Mutex::new(Quota::default()),
             quota_path: None,
             spent: Mutex::new(0),
+            salts_until: Mutex::new(0),
         }
     }
 
@@ -652,6 +656,57 @@ impl Upstream {
             .map_err(|e| UpErr::Api(format!("image: {e}")))
     }
 
+    /// Whether a salts lookup may be made now: false only while the provider's last 429 on that route holds.
+    pub fn salts_open(&self) -> bool {
+        *self.salts_until.lock().expect("salts gate") <= crate::cache::now()
+    }
+
+    /// The replay host's salts for one match, from the provider's `/matches/{id}/salts`.
+    ///
+    /// `Ok(None)` when the provider does not know the match (404) or the answer carries no cluster. Not
+    /// `roundtrip`: that gate is the Steam bucket's, and a shut document window must not stop a lookup that does
+    /// not spend it. This route has its own gate instead, shut by its own 429 for the wait it names.
+    pub async fn salts(&self, id: u64) -> Result<Option<crate::salts::Salt>, UpErr> {
+        if !self.salts_open() {
+            return Err(UpErr::Api("salts: waiting for the provider's retry-after".into()));
+        }
+        let url = format!("{}/matches/{id}/salts", self.base);
+        let mut req = self
+            .client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "curl/8.5.0")
+            .header(reqwest::header::ACCEPT, "*/*");
+        if let Some(key) = &self.key {
+            req = req.header("X-API-KEY", key.as_str());
+        }
+        let reply = req
+            .send()
+            .await
+            .map_err(|e| UpErr::Api(format!("salts: {e}")))?;
+        let status = reply.status().as_u16();
+        if status == 429 {
+            let wait = reply
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60);
+            *self.salts_until.lock().expect("salts gate") = crate::cache::now() + wait;
+            return Err(UpErr::Api(format!("salts: HTTP 429, retry in {wait} s")));
+        }
+        if status == 404 {
+            return Ok(None);
+        }
+        if !reply.status().is_success() {
+            return Err(UpErr::Api(format!("salts: HTTP {status}")));
+        }
+        let doc: Value = reply
+            .json()
+            .await
+            .map_err(|e| UpErr::Api(format!("salts: {e}")))?;
+        Ok(salt_of(&doc))
+    }
+
     pub async fn bytes(&self, url: &str) -> Result<Vec<u8>, UpErr> {
         // The key is deliberately not attached: `url` is the provider's signed artifact host, not its API.
         let reply = self.roundtrip(self.client.get(url), url, "artifact").await?;
@@ -664,6 +719,18 @@ impl Upstream {
             .map(|b| b.to_vec())
             .map_err(|e| UpErr::Api(format!("artifact: {e}")))
     }
+}
+
+/// A `/salts` answer as a [`crate::salts::Salt`], or `None` when it names no cluster.
+pub fn salt_of(doc: &Value) -> Option<crate::salts::Salt> {
+    let number = |key: &str| doc.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let cluster = number("cluster_id").filter(|c| *c > 0)?;
+    let salt = crate::salts::Salt {
+        cluster,
+        metadata_salt: number("metadata_salt"),
+        replay_salt: number("replay_salt"),
+    };
+    (salt.metadata_salt.is_some() || salt.replay_salt.is_some()).then_some(salt)
 }
 
 /// 1-based in the message, 0-based here.

@@ -163,9 +163,9 @@ impl Cache {
     pub fn retain_replays(&self, current: u64) -> (usize, u64) {
         let keep = replay_keep();
         let dir = self.replay_dir();
-        let (deleted, freed) = prune_replays(&dir, keep, current, |id| {
-            self.index_path(id).is_file()
-        });
+        // Only a replay whose full parse is on disk is done with: a provider set beside a replay is a match
+        // still waiting for its upgrade, and the replay is the only way to get it.
+        let (deleted, freed) = prune_replays(&dir, keep, current, |id| self.is_full_sync(id));
         if deleted > 0 {
             eprintln!(
                 "[2dpsl] replays: {deleted} deleted, {freed} B freed, keeping {keep} in {}",
@@ -205,6 +205,24 @@ impl Cache {
                     .map(str::to_string)
             })
             .unwrap_or_default()
+    }
+
+    /// Whether this stamp's demo set is the full local parse of the replay, not the provider's seven-family
+    /// job. A set recorded as `local-parse`, or an index that carries the replay's own `players` (only a parse
+    /// can name them), for sets written before the record existed.
+    pub fn is_full_sync(&self, id: u64) -> bool {
+        let index = self.index_path(id);
+        if !index.is_file() {
+            return false;
+        }
+        if self.read_demo_source(id) == "local-parse" {
+            return true;
+        }
+        std::fs::read(&index)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .map(|doc| doc.get("players").is_some_and(|p| p.as_array().is_some_and(|a| !a.is_empty())))
+            .unwrap_or(false)
     }
 
     /// The stamps this match has a demo index for, sorted. What `/match/{id}/status` reports, so a

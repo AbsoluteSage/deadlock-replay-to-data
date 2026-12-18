@@ -4,11 +4,11 @@
 use crate::cache::{now, Cache};
 use crate::localdemo;
 use crate::queries;
-use crate::salts::{Salts, Sources};
+use crate::salts::{Salt, Salts, Sources};
 use crate::upstream::{UpErr, Upstream};
 use crate::valve::Valve;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,7 +53,19 @@ pub struct App {
     me: Mutex<Option<u64>>,
     /// When the last warm pass ran, epoch seconds; 0 means "never", which is what makes a fresh account warm itself.
     warmed_at: Mutex<u64>,
+    /// Salts the provider's `/salts` route answered, with when; `None` is "it did not know the match".
+    api_salts: Mutex<HashMap<u64, (Option<Salt>, u64)>>,
+    /// What a run is doing right now, per match: `metadata`, `downloading`, `parsing`. Read by `/status`.
+    phase: Mutex<HashMap<u64, &'static str>>,
+    /// Matches whose replay could not be had, with when and why, so a provider set is served rather than a
+    /// loading screen that never ends. Retried after [`UPGRADE_RETRY`].
+    no_replay: Mutex<HashMap<u64, (u64, String)>>,
 }
+
+/// How long a "the provider does not know this match's salts" answer is believed.
+const SALTS_MISS_TTL: u64 = 10 * 60;
+/// How long a failed replay upgrade is left alone before a `/seen` tries it again.
+const UPGRADE_RETRY: u64 = 60 * 60;
 
 /// How many announcements are remembered. A picker can walk a long history, and the queue exists for the
 /// handful that arrive together, not as a library of everything the pak has ever mentioned.
@@ -271,6 +283,9 @@ impl App {
             spot: Mutex::new(None),
             me: Mutex::new(known_account),
             warmed_at: Mutex::new(0),
+            api_salts: Mutex::new(HashMap::new()),
+            phase: Mutex::new(HashMap::new()),
+            no_replay: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1156,8 +1171,129 @@ impl App {
         });
     }
 
+    /// Whether this match is waiting in the queue for the run ahead of it.
+    pub fn is_pending(&self, id: u64) -> bool {
+        self.pending.lock().expect("pending lock").contains(&id)
+    }
+
+    /// What a run for this match is doing right now, if one is.
+    pub fn phase(&self, id: u64) -> Option<&'static str> {
+        self.phase.lock().expect("phase lock").get(&id).copied()
+    }
+
+    fn set_phase(&self, id: u64, phase: Option<&'static str>) {
+        let mut held = self.phase.lock().expect("phase lock");
+        match phase {
+            Some(p) => {
+                held.insert(id, p);
+            }
+            None => {
+                held.remove(&id);
+            }
+        }
+    }
+
+    /// Why this match's replay could not be had on the last try, while that answer is still believed.
+    pub fn replay_unavailable(&self, id: u64) -> Option<String> {
+        let held = self.no_replay.lock().expect("no_replay lock");
+        held.get(&id)
+            .filter(|(at, _)| now().saturating_sub(*at) < UPGRADE_RETRY)
+            .map(|(_, why)| why.clone())
+    }
+
+    /// A match that is complete with the provider's set and could have the full local parse instead: replays are
+    /// on, the set is not already a parse, and the last attempt did not just fail.
+    pub fn wants_upgrade(&self, id: u64) -> bool {
+        self.valve.replays_enabled()
+            && self.cache.is_complete_sync(id)
+            && !self.cache.is_full_sync(id)
+            && self.replay_unavailable(id).is_none()
+    }
+
+    /// The salts for one match: the ledger and Steam's cache first, then the provider's `/salts` route for what
+    /// they do not know. The provider's answer is kept in memory and in `matches/{id}/salts.json`.
+    async fn salt(&self, id: u64) -> Option<Salt> {
+        let local = self.salts.salt_for(id);
+        if local.as_ref().is_some_and(|s| s.has_metadata() && s.has_replay() && s.cluster > 0) {
+            return local;
+        }
+        let api = self.api_salt(id).await;
+        match (local, api) {
+            (Some(mut l), Some(a)) => {
+                if l.cluster == 0 {
+                    l.cluster = a.cluster;
+                }
+                // A salt is only good on its own cluster: take the provider's half only when the clusters agree.
+                if l.cluster == a.cluster {
+                    l.metadata_salt = l.metadata_salt.or(a.metadata_salt);
+                    l.replay_salt = l.replay_salt.or(a.replay_salt);
+                    Some(l)
+                } else if !l.has_replay() && a.has_replay() {
+                    Some(a)
+                } else {
+                    Some(l)
+                }
+            }
+            (l, a) => l.or(a),
+        }
+    }
+
+    async fn api_salt(&self, id: u64) -> Option<Salt> {
+        if let Some((held, at)) = self.api_salts.lock().expect("api salts lock").get(&id).cloned() {
+            if held.is_some() || now().saturating_sub(at) < SALTS_MISS_TTL {
+                return held;
+            }
+        }
+        let path = self.cache.match_dir(id).join("salts.json");
+        if let Some(doc) = self.cache.read_json(&path).await {
+            if let Some(salt) = crate::upstream::salt_of(&doc) {
+                self.api_salts
+                    .lock()
+                    .expect("api salts lock")
+                    .insert(id, (Some(salt.clone()), now()));
+                return Some(salt);
+            }
+        }
+        match self.up.salts(id).await {
+            Ok(found) => {
+                match &found {
+                    Some(salt) => {
+                        eprintln!(
+                            "[2dpsl] match {id}: salts from the provider (cluster {}, replay {})",
+                            salt.cluster,
+                            salt.has_replay()
+                        );
+                        let _ = self
+                            .cache
+                            .write_json(
+                                &path,
+                                &json!({
+                                    "match_id": id,
+                                    "cluster_id": salt.cluster,
+                                    "metadata_salt": salt.metadata_salt,
+                                    "replay_salt": salt.replay_salt,
+                                    "at": now(),
+                                }),
+                            )
+                            .await;
+                    }
+                    None => eprintln!("[2dpsl] match {id}: the provider knows no salts for it"),
+                }
+                self.api_salts
+                    .lock()
+                    .expect("api salts lock")
+                    .insert(id, (found.clone(), now()));
+                found
+            }
+            Err(e) => {
+                eprintln!("[2dpsl] match {id}: {e}");
+                None
+            }
+        }
+    }
+
     pub fn kick(self: &Arc<Self>, id: u64, force: bool) -> Kicked {
-        if !force && self.cache.is_complete_sync(id) {
+        if !force && self.cache.is_complete_sync(id) && !self.wants_upgrade(id) {
             return Kicked::Cached;
         }
         if self.inflight.lock().expect("inflight lock").contains(&id) {
@@ -1225,6 +1361,7 @@ impl App {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             let outcome = app.run(id).await;
+            app.set_phase(id, None);
             app.inflight.lock().expect("inflight lock").remove(&id);
             app.running.store(false, Ordering::Release);
             let state = match &outcome {
@@ -1261,6 +1398,10 @@ impl App {
 
     async fn run(&self, id: u64) -> Result<&'static str, (&'static str, String)> {
         let mut notes: Vec<String> = Vec::new();
+        // Whether this run is the upgrade of a provider set to the full parse: then the provider's job is never
+        // asked for again, whatever happens to the replay.
+        let upgrading = self.valve.replays_enabled() && self.cache.is_complete_sync(id) && !self.cache.is_full_sync(id);
+        self.set_phase(id, Some("metadata"));
 
         // The document, from this machine first: a body Steam's httpcache already holds, then Valve's
         // replay host behind a salt the ingest ledger already fetched. Neither is a provider request, so
@@ -1314,7 +1455,7 @@ impl App {
         // All of it before the demo job on purpose: none of it spends quota, so a shut window would
         // otherwise skip the one half of the match this process can still finish on its own.
         self.adopt_game_replay(id).await;
-        self.replay(id).await;
+        let replay_note = self.replay(id).await;
 
         // The demo set, from the replay on disk if there is one. Measured on match 144979884: 2,635 ms and
         // 471.9 MiB against a provider job that costs a submit, four polls and seven downloads. A failure
@@ -1322,6 +1463,19 @@ impl App {
         match self.local_demo(id).await {
             Some((families, rows)) => {
                 notes.insert(0, format!("{families} families parsed locally, {rows} rows"));
+            }
+            // The full parse is already here (a forced rerun): nothing to replace it with.
+            None if self.cache.is_full_sync(id) => {}
+            None if upgrading || (self.valve.replays_enabled() && self.cache.index_path(id).is_file()) => {
+                // The provider's set is already here and the replay could not be had or parsed: serve what is
+                // here, say why, and do not spend a job on a set that already exists.
+                let why = replay_note.unwrap_or_else(|| "the replay did not parse".into());
+                eprintln!("[2dpsl] match {id}: keeping the provider set: {why}");
+                self.no_replay
+                    .lock()
+                    .expect("no_replay lock")
+                    .insert(id, (now(), why.clone()));
+                notes.push(format!("full replay unavailable: {why}"));
             }
             None => {
                 // A noted match with no metadata has not been ingested yet, and the demo endpoint would answer
@@ -1387,7 +1541,8 @@ impl App {
                 Err(e) => eprintln!("[2dpsl] match {id}: httpcache record: {e}"),
             }
         }
-        let salt = index.salt_for(id)?;
+        drop(index);
+        let salt = self.salt(id).await?;
         if !salt.has_metadata() {
             return None;
         }
@@ -1404,7 +1559,17 @@ impl App {
     /// state — a hash lookup against an index that is rebuilt at most once a minute.
     fn local_possible(&self, id: u64) -> bool {
         let index = self.salts.index();
-        index.body_for(id).is_some() || index.salt_for(id).is_some_and(|s| s.has_metadata())
+        index.body_for(id).is_some()
+            || index.salt_for(id).is_some_and(|s| s.has_metadata())
+            // With replays on, the provider's `/salts` route can name the replay host for any match, and
+            // that route does not spend the document window.
+            || (self.valve.replays_enabled() && self.up.salts_open())
+            || self
+                .api_salts
+                .lock()
+                .expect("api salts lock")
+                .get(&id)
+                .is_some_and(|(s, _)| s.is_some())
     }
 
     /// The 289 MiB file, when `POSTSTATS_LOCAL_REPLAYS` asks for it. Off by default: it is not what the
@@ -1455,23 +1620,31 @@ impl App {
         }
     }
 
-    async fn replay(&self, id: u64) {
+    /// The replay onto this disk when replays are on. `None` when it is there (or not wanted); otherwise why not.
+    async fn replay(&self, id: u64) -> Option<String> {
         if !self.valve.replays_enabled() {
-            return;
+            return Some("replay downloads are off".into());
         }
         let (part, done) = self.cache.replay_paths(id);
         if done.is_file() {
-            return;
+            return None;
         }
-        let Some(salt) = self.salts.salt_for(id) else {
-            return;
+        let Some(salt) = self.salt(id).await else {
+            return Some("no salt for this match on this machine or at the provider".into());
         };
         if !salt.has_replay() {
-            return;
+            return Some("no replay salt for this match".into());
         }
+        self.set_phase(id, Some("downloading"));
         match self.valve.ensure_replay(id, &salt, &part, &done).await {
-            Ok(bytes) => eprintln!("[2dpsl] match {id}: replay {bytes} B on disk"),
-            Err(e) => eprintln!("[2dpsl] match {id}: replay: {e}"),
+            Ok(bytes) => {
+                eprintln!("[2dpsl] match {id}: replay {bytes} B on disk");
+                None
+            }
+            Err(e) => {
+                eprintln!("[2dpsl] match {id}: replay: {e}");
+                Some(format!("replay download: {e}"))
+            }
         }
     }
 
@@ -1485,13 +1658,16 @@ impl App {
         // A set under this stamp is left alone. A provider's seven-family set is already what the page
         // draws; replacing it with a local five-family one would be a silent downgrade of a match that
         // works.
-        if self.cache.index_path(id).is_file() {
+        // A full parse is left alone. A provider set is not: the parse is a superset of it (seventeen families
+        // against seven, and the players' names), so with a replay on disk it is replaced.
+        if self.cache.is_full_sync(id) {
             return None;
         }
         let (_part, done) = self.cache.replay_paths(id);
         if !done.is_file() {
             return None;
         }
+        self.set_phase(id, Some("parsing"));
         // `{id}.dem.dec` beside the replay: the decompressed twin exists only for the length of the parse.
         let twin = done.with_file_name(format!("{id}.dem.dec"));
         let (replay, dec) = (done.clone(), twin.clone());
@@ -1509,6 +1685,8 @@ impl App {
                 return None;
             }
         };
+        // The provider's index goes first, so nothing reads it against artifacts the parse is overwriting.
+        let _ = tokio::fs::remove_file(self.cache.index_path(id)).await;
         match self
             .write_demo_set(id, &families, &names, None, "local-parse", &cost)
             .await
