@@ -61,4 +61,7 @@ families! {
     crates => Crates,
     sinners => Sinners,
     casts => Casts,
+    hero_hits => HeroHits,
+    hero_status => HeroStatus,
+    ability_notice => AbilityNotice,
 }

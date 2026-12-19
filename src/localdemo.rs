@@ -601,6 +601,19 @@ pub struct Sink {
     /// The `casts` family: `(tick, slot, ability id)` -> one `k_EUserMessage_ImportantAbilityUsed`. Keyed by the tick
     /// so two uses in one second stay two rows. A *highlight* list, not the full cast stream (see `families/casts.rs`).
     casts: BTreeMap<(i64, i64, i64, i64), ()>,
+    /// The `heroHits` family: one row per hero-to-hero `k_EUserMsg_Damage`, in message order. Unlike `damage` (5 s
+    /// buckets) this keeps the moment, both seats, the source and the amount, so a reader can tell who hit whom with
+    /// what and when. `kind` is `citadel_type`: the provider lists a hit twice (a generic and a specific source), and
+    /// `kind` is what tells the two apart. `(tick, atk, vic, ability, dmg, hitgroup, kind)`.
+    hits: Vec<[i64; 7]>,
+    /// The `heroStatus` family: changes of the `ActiveModifiers` table where one hero's modifier sits on another hero.
+    /// `(tick, parent seat, caster seat, ability, modifier, change 1|2, duration in ms or -1, stacks)`.
+    statuses: Vec<[i64; 8]>,
+    /// Modifier-table state, advanced once per tick, so `heroStatus` can name who put what on whom.
+    modifiers: boon::ModifierState,
+    /// The `abilityNotice` family: `k_EUserMsg_AbilityNotify`, the "this ability landed a status on you" message.
+    /// `(tick, attacker seat, victim seat, ability, status_impact or -1, refresh 0|1)`.
+    notices: Vec<[i64; 6]>,
     /// Cast events whose caster could not be placed on a seat; kept as a count so an empty family can be explained.
     pub casts_unplaced: i64,
     /// Cast events seen at all, and ability names that did not hash to a known item id (diagnostic).
@@ -712,6 +725,34 @@ impl Sink {
             self.first_tick = tick;
         }
         self.last_tick = self.last_tick.max(tick);
+
+        // `heroStatus`: the modifier table's changes this tick. A modifier is kept when it sits on a hero and was put
+        // there by a different hero (self-buffs, item watchers and creep effects are not a hero acting on a hero).
+        // `changed` rows are skipped: they are refresh noise (156 000 on a zipline immunity alone on one match).
+        for change in self.modifiers.update(ctx) {
+            let kind = match change.kind {
+                boon::ModifierChangeKind::Applied => 1,
+                boon::ModifierChangeKind::Removed => 2,
+                boon::ModifierChangeKind::Changed => continue,
+            };
+            let e = &change.entry;
+            let seat = |h: Option<u32>| h.and_then(|h| self.pawn_seat.get(&((h & 0x3FFF) as i32)).copied());
+            let (Some(parent), Some(caster)) = (seat(e.parent), seat(e.caster)) else { continue };
+            if parent == caster {
+                continue;
+            }
+            let ms = e.duration.filter(|d| *d >= 0.0).map_or(-1, |d| (d * 1000.0).round() as i64);
+            self.statuses.push([
+                tick,
+                parent,
+                caster,
+                i64::from(e.ability_subclass.unwrap_or(0)),
+                i64::from(e.modifier_subclass.unwrap_or(0)),
+                kind,
+                ms,
+                i64::from(e.stack_count.unwrap_or(0)),
+            ]);
+        }
 
         // The packet's entities, not the container's: see the module docs.
         let updated: Vec<i32> = ctx.entities().updated_indices().to_vec();
@@ -1261,6 +1302,8 @@ impl Sink {
         const DAMAGE: u32 = 300;
         /// `k_EUserMessage_ImportantAbilityUsed` (365): a notable ability use, by class name.
         const IMPORTANT_ABILITY_USED: u32 = 365;
+        /// `k_EUserMsg_AbilityNotify` (338): sent when an ability lands a status (stun, silence, root...) on a hero.
+        const ABILITY_NOTIFY: u32 = 338;
         /// `k_EUserMessage_GameOver` (346): the game's own announcement, `winning_team` in the wire's 2|3 numbering.
         /// Measured: exactly one in the match, at 1954 s, naming side 2 — the same side `m_pGameRules.m_iWinningTeam`
         /// flips to a second later.
@@ -1377,11 +1420,36 @@ impl Sink {
                     let (Some(dealer), Some(victim)) = (dealer, victim) else {
                         continue;
                     };
+                    self.hits.push([
+                        event.tick as i64,
+                        dealer,
+                        victim,
+                        src,
+                        i64::from(msg.damage.unwrap_or(0)),
+                        i64::from(msg.hitgroup_id.unwrap_or(-1)),
+                        kind,
+                    ]);
                     let e = self.damage.entry((bucket, dealer, src, kind)).or_insert((0.0, 0.0, 0));
                     e.0 += dmg;
                     e.2 += 1;
                     let e = self.damage.entry((bucket, victim, src, kind)).or_insert((0.0, 0.0, 0));
                     e.1 += dmg;
+                }
+                ABILITY_NOTIFY => {
+                    let Ok(msg) = boon_proto::proto::CCitadelUserMsgAbilityNotify::decode(event.payload.as_slice())
+                    else {
+                        continue;
+                    };
+                    let seat = |h: Option<u32>| h.and_then(|h| self.pawn_seat.get(&((h & 0x3FFF) as i32)).copied());
+                    let (Some(atk), Some(vic)) = (seat(msg.attacker), seat(msg.victim)) else { continue };
+                    self.notices.push([
+                        event.tick as i64,
+                        atk,
+                        vic,
+                        i64::from(msg.ability_id.unwrap_or(0)),
+                        msg.status_impact.map_or(-1, i64::from),
+                        i64::from(msg.is_refresh.unwrap_or(false)),
+                    ]);
                 }
                 IMPORTANT_ABILITY_USED => {
                     let Ok(msg) = boon_proto::proto::CCitadelUserMessageImportantAbilityUsed::decode(
@@ -1848,6 +1916,9 @@ struct DamageMsg {
     ability_id: Option<u32>,
     #[prost(int32, optional, tag = "19")]
     hits: Option<i32>,
+    /// Read by `heroHits`; the body part the hit landed on.
+    #[prost(int32, optional, tag = "21")]
+    hitgroup_id: Option<i32>,
 }
 
 /// The damage family: a 5 s bucket per (player, source, kind) with both directions of the exchange.
@@ -1867,6 +1938,40 @@ const CASTS: &[(&str, Kind)] = &[
     ("t", Kind::ReqI64),
     ("slot", Kind::ReqI64),
     ("ability", Kind::ReqI64),
+];
+/// The `heroHits` family: one row per hero-to-hero damage message. `t` is the second, `tick` the exact tick.
+const HERO_HITS: &[(&str, Kind)] = &[
+    ("t", Kind::ReqI64),
+    ("tick", Kind::ReqI64),
+    ("atk", Kind::ReqI64),
+    ("vic", Kind::ReqI64),
+    ("ability", Kind::ReqI64),
+    ("dmg", Kind::ReqI64),
+    ("hitgroup", Kind::ReqI64),
+    ("kind", Kind::ReqI64),
+];
+/// The `heroStatus` family: one row per apply (`change` 1) or removal (`change` 2) of a modifier that one hero holds on
+/// another. `ability` and `modifier` are MurmurHash ids like `items.item`; `dur_ms` is -1 when the modifier has none.
+const HERO_STATUS: &[(&str, Kind)] = &[
+    ("t", Kind::ReqI64),
+    ("tick", Kind::ReqI64),
+    ("slot", Kind::ReqI64),
+    ("caster", Kind::ReqI64),
+    ("ability", Kind::ReqI64),
+    ("modifier", Kind::ReqI64),
+    ("change", Kind::ReqI64),
+    ("dur_ms", Kind::ReqI64),
+    ("stacks", Kind::ReqI64),
+];
+/// The `abilityNotice` family: `k_EUserMsg_AbilityNotify`, `impact` is `status_impact` (-1 when absent).
+const ABILITY_NOTICE: &[(&str, Kind)] = &[
+    ("t", Kind::ReqI64),
+    ("tick", Kind::ReqI64),
+    ("atk", Kind::ReqI64),
+    ("vic", Kind::ReqI64),
+    ("ability", Kind::ReqI64),
+    ("impact", Kind::ReqI64),
+    ("refresh", Kind::ReqI64),
 ];
 const MINION: &[(&str, Kind)] = &[
     ("t", Kind::ReqI64),
@@ -2531,6 +2636,9 @@ impl Sink {
             "crates" => self.world.crates_table(),
             "sinners" => self.world.sinners_table(),
             "casts" => self.casts_table(),
+            "heroHits" => self.hero_hits_table(),
+            "heroStatus" => self.hero_status_table(),
+            "abilityNotice" => self.ability_notice_table(),
             _ => return None,
         })
     }
@@ -2747,6 +2855,39 @@ impl Sink {
         t
     }
 
+    fn hero_hits_table(&self) -> Table {
+        let mut t = Table::new(HERO_HITS);
+        for h in &self.hits {
+            t.i64("t", Some(h[0] / TICK_RATE));
+            for (name, v) in ["tick", "atk", "vic", "ability", "dmg", "hitgroup", "kind"].into_iter().zip(h) {
+                t.i64(name, Some(*v));
+            }
+        }
+        t
+    }
+
+    fn hero_status_table(&self) -> Table {
+        let mut t = Table::new(HERO_STATUS);
+        for r in &self.statuses {
+            t.i64("t", Some(r[0] / TICK_RATE));
+            for (name, v) in ["tick", "slot", "caster", "ability", "modifier", "change", "dur_ms", "stacks"].into_iter().zip(r) {
+                t.i64(name, Some(*v));
+            }
+        }
+        t
+    }
+
+    fn ability_notice_table(&self) -> Table {
+        let mut t = Table::new(ABILITY_NOTICE);
+        for r in &self.notices {
+            t.i64("t", Some(r[0] / TICK_RATE));
+            for (name, v) in ["tick", "atk", "vic", "ability", "impact", "refresh"].into_iter().zip(r) {
+                t.i64(name, Some(*v));
+            }
+        }
+        t
+    }
+
     fn damage_table(&self) -> Table {
         let mut t = Table::new(HERO_DAMAGE);
         for ((b, slot, src, kind), (dealt, taken, n)) in &self.damage {
@@ -2783,6 +2924,9 @@ impl Sink {
             ("crates", self.world.crates_table()),
             ("sinners", self.world.sinners_table()),
             ("casts", self.casts_table()),
+            ("heroHits", self.hero_hits_table()),
+            ("heroStatus", self.hero_status_table()),
+            ("abilityNotice", self.ability_notice_table()),
         ]
     }
 }
@@ -2895,6 +3039,12 @@ pub fn local_s_est(id: &str) -> Option<(i64, i64)> {
         "ziplines" => Some((1, 8_000)),
         // A highlight list, one row per notable ability use: 2 208 on match 151579166 (44 min), 8 000 is a ceiling.
         "casts" => Some((1, 8_000)),
+        // One row per hero-to-hero damage message: 14 583 on match 151579166 (44 min); 30 000 is a ceiling.
+        "heroHits" => Some((1, 30_000)),
+        // Apply and removal of hero-on-hero modifiers: measured in the thousands on match 151579166; 30 000 is a ceiling.
+        "heroStatus" => Some((1, 30_000)),
+        // 295 on match 151579166 (all heroes, incl. parries); 3 000 is a ceiling.
+        "abilityNotice" => Some((1, 3_000)),
         "heroDamage" => Some((DAMAGE_S, 12_000)),
         // Once a second while the Idol is on the map: 1 300 rows measured on match 151579166.
         "idol" => Some((1, 6_000)),
@@ -2978,6 +3128,8 @@ pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<S
     event_ids.push(300);
     // `365` is `k_EUserMessage_ImportantAbilityUsed`; the `casts` family reads it. Left out, it decodes to nothing.
     event_ids.push(365);
+    // `338` is `k_EUserMsg_AbilityNotify`; the `abilityNotice` family reads it.
+    event_ids.push(338);
     let events: HashSet<u32> = event_ids.into_iter().collect();
     parser
         .run_to_end_with_event_types_filtered(&filter, &events, |ctx, messages| {
@@ -3243,6 +3395,12 @@ mod tests {
             ("crates", &["id", "born", "broke", "gone", "x", "y"]),
             ("sinners", &["t", "id", "hp", "hp_max", "state", "souls", "x", "y"]),
             ("casts", &["t", "slot", "ability"]),
+            ("heroHits", &["t", "tick", "atk", "vic", "ability", "dmg", "hitgroup", "kind"]),
+            (
+                "heroStatus",
+                &["t", "tick", "slot", "caster", "ability", "modifier", "change", "dur_ms", "stacks"],
+            ),
+            ("abilityNotice", &["t", "tick", "atk", "vic", "ability", "impact", "refresh"]),
         ];
         let mut sink = Sink::default();
         // One group each, so `tables()` yields every family even with no replay behind it. The local-only families
